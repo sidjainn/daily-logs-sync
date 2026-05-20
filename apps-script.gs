@@ -500,8 +500,9 @@ function llmTag_(entryText) {
   try { outer = JSON.parse(resp.getContentText()); } catch (e) { return null; }
   const content = outer.message && outer.message.content;
   if (!content) return null;
-  try { return JSON.parse(content); } catch (e) {
-    Logger.log(`LLM bad JSON: ${content.slice(0, 300)}`);
+  const cleaned = stripJsonFence_(content);
+  try { return JSON.parse(cleaned); } catch (e) {
+    Logger.log(`LLM bad JSON: ${cleaned.slice(0, 300)}`);
     return null;
   }
 }
@@ -510,14 +511,36 @@ function llmHighlight_(entryText) {
   const apiKey = PropertiesService.getScriptProperties().getProperty(LLM_API_KEY_PROP);
   if (!apiKey) { Logger.log(`missing ${LLM_API_KEY_PROP} — echo will use full body`); return null; }
 
-  const system = `You summarize personal journal entries for a "memories" digest email.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const out = llmHighlightOnce_(entryText, apiKey);
+    if (out) return out;
+    Logger.log(`llm highlight attempt ${attempt} failed; ${attempt < 2 ? 'retrying' : 'giving up'}`);
+  }
+  return null;
+}
+
+function llmHighlightOnce_(entryText, apiKey) {
+  const system = `You write the "memories" echo of a journal entry — the past self talking to the present self. Tone: vivid, specific, a little playful. Pull people, tensions, surprises. Avoid LinkedIn-grade summaries.
+
 Output ONLY valid JSON, no prose, no code fences. Schema:
 {
-  "one_liner": "<one short sentence under 100 chars capturing the day's vibe>",
-  "highlights": [<3-5 short bullets, each under 100 chars, present tense, lowercase first letter, no trailing period>]
+  "quote": "<one short sentence pulled VERBATIM from the entry — most vivid, surprising, or emotionally loaded line. Keep author's exact words and lowercase if they were lowercase. Under 160 chars.>",
+  "scene": "<one sentence in second person ('You were...') under 100 chars, setting the mood of that day. NOT a summary. e.g. 'You were deep in agent-building flow that day.' or 'You were sore from kalari and quietly proud.'>",
+  "bullets": [<3-5 short bullets under 100 chars each. Be SPECIFIC: name people, name places, name the tension. Use present tense, lowercase, no trailing period. Each bullet must contain a concrete noun (person, place, object, decision) — never an abstract summary.>],
+  "prompt": "<one short open question, under 80 chars, gently nudging the present self to reflect on a thread from that day. e.g. 'Where's the Komal thread now?' or 'Still doing the morning meditation?'>"
 }
-Focus on: what happened, who was there, how they felt, decisions made.
-Skip: filler, weather, generic todos.`;
+
+Good bullet examples:
+- "komal — distance was new, anger still cooling"
+- "burned 80% of weekly ollama quota in one sitting"
+- "borrowed hari's bike, wind in face"
+
+Bad bullet examples (do NOT do this):
+- "a productive day of automation"
+- "spent time on personal growth"
+- "had meaningful conversations"
+
+If the entry is sparse, return fewer bullets rather than padding.`;
 
   const body = {
     model: LLM_MODEL,
@@ -542,17 +565,31 @@ Skip: filler, weather, generic todos.`;
   }
 
   let outer;
-  try { outer = JSON.parse(resp.getContentText()); } catch (e) { return null; }
-  const content = outer.message && outer.message.content;
-  if (!content) return null;
-  try {
-    const parsed = JSON.parse(content);
-    if (!parsed || (!parsed.one_liner && !(parsed.highlights && parsed.highlights.length))) return null;
-    return parsed;
-  } catch (e) {
-    Logger.log(`LLM highlight bad JSON: ${content.slice(0, 300)}`);
+  try { outer = JSON.parse(resp.getContentText()); } catch (e) {
+    Logger.log(`LLM highlight outer parse fail: ${resp.getContentText().slice(0, 400)}`);
     return null;
   }
+  const content = outer.message && outer.message.content;
+  if (!content) { Logger.log('LLM highlight empty content'); return null; }
+  const cleaned = stripJsonFence_(content);
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (!parsed) return null;
+    const hasContent = parsed.quote || parsed.scene || (parsed.bullets && parsed.bullets.length) || parsed.prompt;
+    if (!hasContent) { Logger.log(`LLM highlight empty schema: ${cleaned.slice(0, 400)}`); return null; }
+    return parsed;
+  } catch (e) {
+    Logger.log(`LLM highlight bad JSON: ${cleaned.slice(0, 400)}`);
+    return null;
+  }
+}
+
+function stripJsonFence_(s) {
+  if (!s) return s;
+  let t = String(s).trim();
+  t = t.replace(/^```(?:json)?\s*\n?/i, '');
+  t = t.replace(/\n?```\s*$/i, '');
+  return t.trim();
 }
 
 // ===== ECHOES =====
@@ -567,8 +604,9 @@ function fetchEntryAt_(date) {
   if (!f) return null;
   const r = UrlFetchApp.fetch(f.download_url, { muteHttpExceptions: true });
   if (r.getResponseCode() !== 200) return null;
-  const { content } = splitFrontmatter_(r.getContentText());
-  return { name: f.name, content };
+  const { fm, content } = splitFrontmatter_(r.getContentText());
+  const tags = fm ? parseFrontmatter_(fm) : {};
+  return { name: f.name, content, tags };
 }
 
 function renderEchoesEmail_(today, sections) {
@@ -576,19 +614,30 @@ function renderEchoesEmail_(today, sections) {
   h += `<h1 style="font-size:22px;">📅 Echoes for ${formatDate_(today)}</h1>`;
   for (const s of sections) {
     h += `<hr style="border:0;border-top:1px solid #eee;margin:24px 0;">`;
-    h += `<h2 style="font-size:17px;color:#666;">🗓 ${s.label} — ${formatDate_(s.date)}</h2>`;
+    h += `<h2 style="font-size:17px;color:#666;margin-bottom:4px;">🗓 ${s.label} — ${formatDate_(s.date)}</h2>`;
+
+    const tags = (s.entry && s.entry.tags) || {};
+    const badge = moodBadge_(tags);
+    if (badge) h += `<div style="font-size:13px;color:#888;margin:0 0 14px;">${badge}</div>`;
+
     if (s.summary) {
-      if (s.summary.one_liner) {
-        h += `<p style="font-style:italic;font-size:16px;color:#444;margin:8px 0 12px;">${escapeHtml_(s.summary.one_liner)}</p>`;
+      if (s.summary.quote) {
+        h += `<blockquote style="margin:14px 0;padding:10px 16px;border-left:3px solid #d4b863;background:#fdf9ef;font-size:16px;color:#333;line-height:1.5;">"${escapeHtml_(s.summary.quote)}"</blockquote>`;
       }
-      if (s.summary.highlights && s.summary.highlights.length) {
-        h += `<ul style="font-size:15px;line-height:1.6;padding-left:20px;margin:8px 0;">`;
-        for (const b of s.summary.highlights) {
-          h += `<li style="margin-bottom:4px;">${escapeHtml_(b)}</li>`;
+      if (s.summary.scene) {
+        h += `<p style="font-size:15px;color:#555;margin:10px 0 14px;">${escapeHtml_(s.summary.scene)}</p>`;
+      }
+      if (s.summary.bullets && s.summary.bullets.length) {
+        h += `<ul style="font-size:15px;line-height:1.7;padding-left:20px;margin:8px 0 16px;list-style:none;">`;
+        for (const b of s.summary.bullets) {
+          h += `<li style="margin-bottom:6px;">✨ ${escapeHtml_(b)}</li>`;
         }
         h += `</ul>`;
       }
-      h += `<details style="margin-top:12px;"><summary style="cursor:pointer;color:#888;font-size:13px;">show full entry</summary>`;
+      if (s.summary.prompt) {
+        h += `<p style="font-size:14px;color:#7a6520;font-style:italic;margin:12px 0 4px;">→ ${escapeHtml_(s.summary.prompt)}</p>`;
+      }
+      h += `<details style="margin-top:14px;"><summary style="cursor:pointer;color:#888;font-size:13px;">show full entry</summary>`;
       h += `<div style="white-space:pre-wrap;line-height:1.6;font-size:14px;color:#555;margin-top:8px;">${escapeHtml_(s.entry.content)}</div>`;
       h += `</details>`;
     } else {
@@ -596,6 +645,20 @@ function renderEchoesEmail_(today, sections) {
     }
   }
   return h + `</div>`;
+}
+
+function moodBadge_(tags) {
+  const parts = [];
+  if (tags.mood != null) {
+    const m = parseInt(tags.mood, 10);
+    let face = '😐';
+    if (m >= 9) face = '🤩'; else if (m >= 7) face = '😄'; else if (m >= 5) face = '🙂'; else if (m >= 3) face = '😕'; else if (m >= 1) face = '😔';
+    parts.push(`${face} ${m}/10`);
+  }
+  if (tags.emotions && tags.emotions.length) {
+    parts.push(tags.emotions.slice(0, 3).join(' · '));
+  }
+  return parts.join(' · ');
 }
 
 function formatDate_(d) {
