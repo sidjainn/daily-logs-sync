@@ -12,6 +12,7 @@ const LLM_API_KEY_PROP = 'OLLAMA_API_KEY';
 
 const ECHO_ANCHORS_MONTHS = [1, 3, 6, 12];
 const ECHO_INTERVAL_DAYS = 4;
+const DAILY_LOOKBACK_DAYS = 3;  // dailyRun scans last N days — covers write-later-than-day entries
 
 const POSTHOG_HOST = 'https://us.i.posthog.com'; // use 'https://eu.i.posthog.com' if EU
 const POSTHOG_API_KEY_PROP = 'POSTHOG_API_KEY';
@@ -113,15 +114,19 @@ function posthogBatch_(batch, apiKey) {
 }
 
 function dailyRun() {
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  const y = yesterday.getFullYear();
-  const m = yesterday.getMonth() + 1;
-  const d = yesterday.getDate();
-  const docName = `${MONTHS[m-1]} daily log ${y}`;
-  const doc = findDocByName_(docName);
-  if (!doc) { Logger.log(`doc not found: ${docName}`); return; }
-  processOneDay_(doc, y, m, d);
+  // Scan last DAILY_LOOKBACK_DAYS so write-later-than-the-day entries still sync.
+  // pushTab_ no-ops when content is unchanged, so re-checking is cheap.
+  for (let back = 1; back <= DAILY_LOOKBACK_DAYS; back++) {
+    const target = new Date();
+    target.setDate(target.getDate() - back);
+    const y = target.getFullYear();
+    const m = target.getMonth() + 1;
+    const d = target.getDate();
+    const docName = `${MONTHS[m-1]} daily log ${y}`;
+    const doc = findDocByName_(docName);
+    if (!doc) { Logger.log(`doc not found: ${docName}`); continue; }
+    processOneDay_(doc, y, m, d);
+  }
 }
 
 function echoesDigest() {
