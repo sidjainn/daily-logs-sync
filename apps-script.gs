@@ -9,6 +9,9 @@ const LLM_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 const LLM_MODEL = 'openai/gpt-oss-120b';
 const LLM_API_KEY_PROP = 'GROQ_API_KEY';
 
+// Optional parent of year folders. Each year contains a 'Daily logs' folder.
+const JOURNAL_DRIVE_ROOT_ID = '';
+
 const ECHO_ANCHORS_MONTHS = [1, 3, 6, 12];
 const ECHO_INTERVAL_DAYS = 4;
 const DAILY_LOOKBACK_DAYS = 3;  // dailyRun scans last N days — covers write-later-than-day entries
@@ -137,21 +140,21 @@ function posthogBatch_(batch, apiKey) {
 function dailyRun() {
   withSyncLock_(() => {
     const deadline = Date.now() + SYNC_TIME_BUDGET_MS;
-    const today = new Date();
+    const today = scriptCalendarDate_();
     const oldest = new Date(today);
-    oldest.setDate(oldest.getDate() - DAILY_LOOKBACK_DAYS);
-    const oldestDate = Utilities.formatDate(oldest, Session.getScriptTimeZone(), 'yyyy-MM-dd');
-    retryOlderPendingEvents_(oldestDate, deadline);
+    oldest.setUTCDate(oldest.getUTCDate() - DAILY_LOOKBACK_DAYS);
+    retryOlderPendingEvents_(oldest.toISOString().slice(0, 10), deadline);
 
     const docs = new Map();
+    const folders = new Map();
     for (let back = 1; back <= DAILY_LOOKBACK_DAYS && Date.now() < deadline; back++) {
       const target = new Date(today);
-      target.setDate(target.getDate() - back);
-      const y = target.getFullYear();
-      const m = target.getMonth() + 1;
-      const d = target.getDate();
+      target.setUTCDate(target.getUTCDate() - back);
+      const y = target.getUTCFullYear();
+      const m = target.getUTCMonth() + 1;
+      const d = target.getUTCDate();
       const docName = `${MONTHS[m-1]} daily log ${y}`;
-      if (!docs.has(docName)) docs.set(docName, findDocByName_(docName));
+      if (!docs.has(docName)) docs.set(docName, findDocByName_(docName, y, folders));
       const doc = docs.get(docName);
       if (!doc) { Logger.log(`doc not found: ${docName}`); continue; }
       processOneDay_(doc, y, m, d);
@@ -231,31 +234,93 @@ function installSentimentTrigger() {
 }
 
 // ===== DOC LAYER =====
-function findDocByName_(name) {
-  const it = DriveApp.getFilesByName(name);
-  while (it.hasNext()) {
-    const f = it.next();
-    if (f.getMimeType() === MimeType.GOOGLE_DOCS) return DocumentApp.openById(f.getId());
+function scriptCalendarDate_() {
+  const date = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  return new Date(`${date}T00:00:00Z`);
+}
+
+function uniqueChildFolder_(parent, name) {
+  const matches = parent.getFoldersByName(name);
+  if (!matches.hasNext()) return null;
+  const folder = matches.next();
+  if (matches.hasNext()) throw new Error(`More than one "${name}" folder under "${parent.getName()}"`);
+  return folder;
+}
+
+function journalYearFolder_(root, year) {
+  const folder = uniqueChildFolder_(root, String(year));
+  return folder ? uniqueChildFolder_(folder, 'Daily logs') : null;
+}
+
+function findDocByName_(name, year, folders) {
+  let matches;
+  if (JOURNAL_DRIVE_ROOT_ID) {
+    if (!folders.has(year)) {
+      const root = DriveApp.getFolderById(JOURNAL_DRIVE_ROOT_ID);
+      folders.set(year, journalYearFolder_(root, year));
+    }
+    const folder = folders.get(year);
+    if (!folder) return null;
+    matches = folder.getFilesByName(name);
+  } else {
+    matches = DriveApp.getFilesByName(name);
   }
-  return null;
+
+  let file = null;
+  while (matches.hasNext()) {
+    const current = matches.next();
+    if (current.getMimeType() !== MimeType.GOOGLE_DOCS) continue;
+    if (file) throw new Error(`More than one Google Doc named "${name}" in the "Daily logs" folder`);
+    file = current;
+    if (!JOURNAL_DRIVE_ROOT_ID) break;
+  }
+  return file ? DocumentApp.openById(file.getId()) : null;
 }
 
 function findAllLogDocs_() {
   const out = [];
-  const it = DriveApp.searchFiles('mimeType = "application/vnd.google-apps.document" and title contains "daily log"');
-  while (it.hasNext()) {
-    const f = it.next();
-    const m = f.getName().match(/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+daily\s+log\s+(\d{4})$/i);
-    if (!m) continue;
-    out.push({
-      doc: DocumentApp.openById(f.getId()),
-      year: parseInt(m[2], 10),
-      monthNum: MONTHS.findIndex(x => x.toLowerCase() === m[1].toLowerCase()) + 1,
-      name: f.getName(),
-    });
+  if (JOURNAL_DRIVE_ROOT_ID) {
+    const root = DriveApp.getFolderById(JOURNAL_DRIVE_ROOT_ID);
+    const children = root.getFolders();
+    const years = new Set();
+    while (children.hasNext()) {
+      const name = children.next().getName();
+      if (/^\d{4}$/.test(name)) years.add(Number(name));
+    }
+    for (const year of years) {
+      const folder = journalYearFolder_(root, year);
+      if (!folder) continue;
+      const files = folder.getFilesByType(MimeType.GOOGLE_DOCS);
+      const months = new Set();
+      while (files.hasNext()) {
+        const entry = journalDocEntry_(files.next());
+        if (!entry || entry.year !== year) continue;
+        if (months.has(entry.monthNum)) throw new Error(`More than one journal Doc for ${entry.name}`);
+        months.add(entry.monthNum);
+        out.push(entry);
+      }
+    }
+  } else {
+    const files = DriveApp.searchFiles('mimeType = "application/vnd.google-apps.document" and title contains "daily log"');
+    while (files.hasNext()) {
+      const entry = journalDocEntry_(files.next());
+      if (entry) out.push(entry);
+    }
   }
   out.sort((a, b) => a.year - b.year || a.monthNum - b.monthNum);
   return out;
+}
+
+function journalDocEntry_(file) {
+  const name = file.getName();
+  const m = name.match(/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+daily\s+log\s+(\d{4})$/i);
+  if (!m) return null;
+  return {
+    doc: DocumentApp.openById(file.getId()),
+    year: Number(m[2]),
+    monthNum: MONTHS.findIndex(month => month.toLowerCase() === m[1].toLowerCase()) + 1,
+    name,
+  };
 }
 
 function processDoc_(doc, year) {
