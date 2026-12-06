@@ -62,6 +62,7 @@ Inside the Apps Script editor, open the `Code.gs` file you just pasted into. The
 | `POSTHOG_HOST` | `us.i.posthog.com` or `eu.i.posthog.com` | US |
 | `POSTHOG_EVENT_NAME` | Event name in PostHog (e.g. `'daily_log'`) | `'EVENT_NAME'` |
 | `LLM_MODEL` | Groq model that supports [strict JSON schema output](https://console.groq.com/docs/structured-outputs) and the configured reasoning effort | `'openai/gpt-oss-120b'` |
+| `JOURNAL_DRIVE_ROOT_ID` | Optional Drive folder ID for year folders, each with a `Daily logs` subfolder | Empty searches the accessible Drive by exact Doc title |
 | `METADATA_BACKFILL_START` | First journal date to repair, in `YYYY-MM-DD` format | Empty until set |
 | `METADATA_BACKFILL_END` | Last journal date to repair, in `YYYY-MM-DD` format | Today in the script time zone |
 | `ECHO_INTERVAL_DAYS` | Days between echo emails | `4` |
@@ -95,7 +96,17 @@ The script needs a specific naming convention to pick up dates correctly. Get th
 ✅ `Dec daily log 2025`
 ❌ `May 2026 logs` · `daily log May 2026` · `May daily log` (no year)
 
-**Year** comes from the Doc name. **Month + day** come from the tab title.
+**Year** comes from the Doc name. **Month + day** come from the tab title. The daily job calculates each target date in the Apps Script project time zone, so a lookback that crosses January 1 reads Docs from both years.
+
+To scope the lookup to one Drive tree, set `JOURNAL_DRIVE_ROOT_ID` to the parent folder ID. Use this layout, with the same structure each year.
+
+```text
+Reflections/
+  2026/Daily logs/Dec daily log 2026
+  2027/Daily logs/Jan daily log 2027
+```
+
+Put each new monthly Doc in that year's `Daily logs` folder. The script picks the folder and Doc from the date without an annual configuration change. The metadata repair dates only affect the one-off repair functions.
 
 **Tab title** — must contain a month + day, anywhere in the title. The script matches:
 
