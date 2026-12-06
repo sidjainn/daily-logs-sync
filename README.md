@@ -4,18 +4,18 @@
 
 A small automation that turns your daily Google Docs journal entries into something more useful. Every entry gets backed up to GitHub, tagged by AI for mood, emotions, people, and themes, emailed back to you as flashbacks from 1 / 3 / 6 / 12 months ago like Google Photos memories, and streamed to PostHog so you can notice interesting patterns from your journaling.
 
-You simply keep writing the way you already do. The system just needs to be set up once, and is free.
+You simply keep writing the way you already do. The system runs on Apps Script and uses Groq for inference.
 
 ▶️ **[Watch the video walkthrough](https://youtu.be/N4JE-jT3VMM)**
 
 ## What it does
 
 - **Reads & backs up entries** — pulls your daily journal entries from a Google Doc (one Doc per month, one tab per day), converts each to clean markdown, and pushes to a private GitHub repo as `YYYY/MM/YYYY-MM-DD--slug.md` with YAML frontmatter
-- **LLM-tagged frontmatter** — structured `mood`, `emotions`, `emotion_scores`, `people`, `activities`, `themes`, `summary` via [Ollama's hosted Cloud API](https://ollama.com/search?c=cloud) (free — not the local Ollama runtime)
+- **LLM-tagged frontmatter** — structured `mood`, `emotions`, `emotion_scores`, `people`, `activities`, `themes`, `summary` via [Groq](https://console.groq.com/docs/structured-outputs)
 - **Email echoes** — periodic digest of past-self entries from 1 / 3 / 6 / 12 months ago, with LLM-generated highlights
 - **PostHog events** — a `daily_log` event per entry with rich properties (date parts, day-of-week, weekend flag, dominant emotion, counts) ready for HogQL dashboards
-- **De-duplicated sync** — re-running never duplicates GitHub commits or PostHog events
-- **Backfill** — process every Doc you already have, or backfill all existing markdown entries into PostHog as historical events
+- **Retryable sync** — unchanged tagged entries skip GitHub writes. PostHog delivery retries reuse the event ID and timestamp.
+- **Backfill** — process existing Docs, import markdown into PostHog, or repair missing GitHub and PostHog metadata for a date range
 - **Optional sentiment report** — weekly HTML chart (`reports/sentiment.html`) written back into the same repo
 - **Self-hosted, no servers** — runs entirely on Google Apps Script's free time-based triggers
 
@@ -40,7 +40,7 @@ Apps Script
 
 ## Getting started
 
-You need a Google account and a private GitHub repo (the storage layer — required). The LLM API key and PostHog are each optional — the script soft-skips either integration if its key isn't set.
+You need a Google account and a private GitHub repo (the storage layer — required). Groq enables tagging and Echoes highlights. PostHog capture is optional.
 
 > ⚠️ **Step 4 (Google Doc naming) is the most common setup snag.** If `dailyRun` finds no entry, jump there first.
 
@@ -61,7 +61,9 @@ Inside the Apps Script editor, open the `Code.gs` file you just pasted into. The
 | `GITHUB_BRANCH` | Branch | `'main'` |
 | `POSTHOG_HOST` | `us.i.posthog.com` or `eu.i.posthog.com` | US |
 | `POSTHOG_EVENT_NAME` | Event name in PostHog (e.g. `'daily_log'`) | `'EVENT_NAME'` |
-| `LLM_MODEL` | Any Ollama Cloud model — free, [pick from the model list](https://ollama.com/search?c=cloud) | `'gemma4:31b-cloud'` |
+| `LLM_MODEL` | Groq model that supports [strict JSON schema output](https://console.groq.com/docs/structured-outputs) and the configured reasoning effort | `'openai/gpt-oss-120b'` |
+| `METADATA_BACKFILL_START` | First journal date to repair, in `YYYY-MM-DD` format | Empty until set |
+| `METADATA_BACKFILL_END` | Last journal date to repair, in `YYYY-MM-DD` format | Today in the script time zone |
 | `ECHO_INTERVAL_DAYS` | Days between echo emails | `4` |
 | `ECHO_ANCHORS_MONTHS` | Months-ago to echo | `[1, 3, 6, 12]` |
 
@@ -76,10 +78,12 @@ In Apps Script: **Project Settings** (gear icon) → **Script properties** → a
 | Property | Required for | How to get |
 |---|---|---|
 | `GITHUB_TOKEN` | GitHub sync | [Create a fine-grained token](https://github.com/settings/personal-access-tokens/new) with `Contents: read & write` scope on your target repo |
-| `OLLAMA_API_KEY` | LLM tagging + echoes highlights | Free — [ollama.com](https://ollama.com) → sign up → **API keys**. This is Ollama's hosted Cloud API (not the local desktop runtime). Several cloud models available; swap via `LLM_MODEL` |
+| `GROQ_API_KEY` | LLM tagging and Echoes highlights | [Groq Console → API Keys](https://console.groq.com/keys) |
 | `POSTHOG_API_KEY` | PostHog events | [Project settings → Project API key](https://posthog.com/docs/api#how-to-find-your-api-key) |
+| `POSTHOG_PROJECT_ID` | Preview and repair of historical metadata | Your numeric PostHog project ID |
+| `POSTHOG_PERSONAL_API_KEY` | Finding existing event IDs during historical repair | [Personal API key](https://posthog.com/docs/api#personal-api-keys) with the `query:read` scope and access to the project |
 
-If you skip any of these, the script just won't run that integration. GitHub-less mode still tags and emails. PostHog-less mode still pushes to GitHub.
+Daily sync uses the project API key for event capture. Historical repair also uses the personal API key to look up the original event IDs.
 
 ### 4. Set up your Google Doc ⚠️ highest-friction step
 
@@ -111,14 +115,14 @@ The script needs a specific naming convention to pick up dates correctly. Get th
 
 **Nested tabs** — supported. If you organize by week or theme inside a month Doc, child tabs get flattened and parsed the same way.
 
-Already have Docs in a different format? Rename them, or edit `findAllLogDocs_` (Doc-name regex, line ~206) and `parseDateFromTitle_` (tab-title regex, line ~252) to match yours.
+Already have Docs in a different format? Rename them, or edit `findAllLogDocs_` and `parseDateFromTitle_` to match yours.
 
 ### 5. Authorize and test
 
 In the Apps Script editor:
 
 1. Select function `testAuth` from the dropdown → **Run** → grant permissions on first run
-2. Check **Execution log** — should print `GitHub: 200` and `LLM key set: yes`
+2. Check **Execution log** for `GitHub: OK` and `Groq: OK`. The Groq check uses a synthetic entry.
 3. Run `dailyRun` to sync yesterday's tab, or `backfillAll` to process every Doc you have
 
 ### 6. Install triggers (so it runs itself)
@@ -129,7 +133,7 @@ Run these once each from the Apps Script editor:
 - `installEchoesTrigger` — `echoesDigest` every 4 days at 8am
 - `installSentimentTrigger` — `generateSentimentReport` every Sunday at 2am (optional; needs GitHub)
 
-### 7. Backfill PostHog (optional, one-off)
+### 7. Import existing markdown into PostHog
 
 If you already have months of synced markdown and want them as PostHog events:
 
@@ -137,7 +141,17 @@ If you already have months of synced markdown and want them as PostHog events:
 Run function: backfillPosthog
 ```
 
-This walks the GitHub repo, builds an event per file with the original date as the timestamp, and ships them in batches. UUIDs are deterministic from file paths, so re-running is safe — PostHog dedupes.
+This walks the GitHub repo and imports one event per file, dated to the journal entry. Use it when importing markdown with no corresponding PostHog events.
+
+### 8. Repair missing metadata in GitHub and PostHog
+
+Set `METADATA_BACKFILL_START` and optionally `METADATA_BACKFILL_END`. Both bounds are inclusive journal dates. Set the two PostHog query properties as well as the capture key from Step 3.
+
+1. Run `previewMetadataBackfill` to count files and events that need work.
+2. Run `backfillMissingMetadata` to write the YAML frontmatter and replay the matching events with their original identifiers and timestamps.
+3. After PostHog processes the events, run the preview again and check that the three counts are zero. A repair that reaches its time budget or Groq rate limit can be run again after the reported wait.
+
+The repair uses existing tags when they match the journal body. PostHog eventually deduplicates the replay and retains the enriched event. The replay preserves the existing properties, updates metadata fields, and omits instructions that change person profiles.
 
 ## Optional integrations
 
@@ -145,7 +159,7 @@ GitHub is **required** — it's the storage layer. Everything below is optional 
 
 | Integration | Skip by | Effect |
 |---|---|---|
-| **LLM tagging** | Not setting `OLLAMA_API_KEY` | Entries push with no frontmatter; echoes have no highlights |
+| **LLM tagging** | Skip `GROQ_API_KEY` | Journal bodies still sync to GitHub. Event capture waits for tags, and Echoes uses the full text. |
 | **PostHog** | Not setting `POSTHOG_API_KEY` | No events emitted; everything else works |
 | **Echoes email** | Don't run `installEchoesTrigger` | No digests sent |
 | **Sentiment report** | Don't run `installSentimentTrigger` | No `reports/sentiment.html` |
@@ -155,10 +169,12 @@ GitHub is **required** — it's the storage layer. Everything below is optional 
 | Function | When |
 |---|---|
 | `testAuth` | Sanity-check GitHub + LLM key |
-| `dailyRun` | Process yesterday's entry (triggered daily) |
+| `dailyRun` | Scan recent entries (triggered daily) |
 | `backfillAll` | Re-process every Doc you have |
 | `echoesDigest` | Send the echoes email (triggered every 4 days) |
-| `backfillPosthog` | One-off: push every existing markdown file to PostHog |
+| `backfillPosthog` | One-off import from GitHub into PostHog |
+| `previewMetadataBackfill` | Count files and events needing repair |
+| `backfillMissingMetadata` | Repair missing metadata in GitHub and PostHog for the configured dates |
 | `generateSentimentReport` | Rebuild `reports/sentiment.html` (triggered weekly) |
 
 ## Frontmatter shape
@@ -167,7 +183,6 @@ Each synced markdown file starts with:
 
 ```yaml
 ---
-date: 2026-05-12
 mood: 7
 emotions: [curious, productive, peace]
 emotion_scores:
@@ -183,8 +198,7 @@ summary: Built the sync pipeline end-to-end and went for an evening walk.
 
 ## Notes
 
-- All PostHog events get a deterministic UUID per file, so backfills and re-runs never create duplicates.
-- The LLM prompt asks for strict JSON output. If your model drifts, swap `LLM_MODEL` for another free Ollama Cloud model ([model list](https://ollama.com/search?c=cloud)).
+- Daily event delivery keeps pending IDs in Script Properties so a retry can reuse them. Historical repairs reuse IDs returned by the PostHog query.
 - The Apps Script trigger UI only shows "Daily" — interval-based triggers like "every 4 days" exist programmatically but the UI rounds them visually. Use the `installEchoesTrigger` function to set them; don't recreate via the UI.
 
 ---
